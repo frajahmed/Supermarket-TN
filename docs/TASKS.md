@@ -5,7 +5,7 @@ CI auf GitHub (`.github/workflows/ci.yml`) führt bei jedem Push `scripts/test-a
 Status: `offen` → `in Arbeit (Agent)` → `zur Prüfung` → `erledigt` (nur Claude setzt `erledigt`) oder `zurück an Agent` (mit Befund).
 Reihenfolge = Priorität. Abhängigkeiten stehen bei der Aufgabe. Regeln und Definition of Done: siehe `AGENTS.md`.
 
-**Nächste Aufgabe:** T-104 (Offline-Sync), danach Installation beim Kunden und Datensicherung; T-117 Gerätetest bei Ahmed. T-117 (Gerätetest) läuft parallel bei Ahmed.
+**Nächste Aufgabe:** T-104 (Offline-Sync), danach die Stufe-A-Arbeiten T-120 bis T-127 (Betriebssicherheit, siehe [`docs/SCALING.md`](SCALING.md)) – sie sollen vor dem zweiten Kunden fertig sein. T-117 (Gerätetest) läuft parallel bei Ahmed.
 
 ## Erledigt
 
@@ -155,6 +155,210 @@ Abnahmekriterien:
 
 ---
 
+# Betriebssicherheit und Skalierung (T-120 ff.)
+
+Begründung, Stufenmodell und Prioritäten: [`docs/SCALING.md`](SCALING.md).
+Befunde der Sicherheitsprüfung: [`docs/SECURITY.md`](SECURITY.md).
+
+**Stufe A (T-120 bis T-127) soll vor dem zweiten Kunden fertig sein.** T-104
+bleibt davor, weil der Pilotkunde den Offline-Sync fachlich braucht.
+
+## T-120 · Rate Limit auf dem Kundenserver
+**Status:** offen · **Schwere:** hoch · **Stufe:** A
+
+Der Lizenzserver hat einen Begrenzer, der Kundenserver keinen. `POST /auth/challenge`
+ist unbegrenzt; bei 10 000 offenen Einträgen antwortet der Challenge-Speicher mit 429
+für **alle** Geräte im Laden. Jemand im WLAN kann damit die Anmeldung lahmlegen.
+
+- Begrenzung je Absender-IP **und** je Gerät für `/auth/challenge`, `/auth/login`, `/auth/refresh`.
+- Der Challenge-Speicher darf nie mehr als eine feste Zahl Einträge **je Gerät** halten.
+- Anmeldeversuche mit unbekannter E-Mail zählen gegen die IP, nicht ins Leere.
+
+Abnahmekriterien:
+1. Test: 200 Challenge-Anfragen von einer IP → ab Grenze 429, ein **anderes** Gerät kann sich weiterhin anmelden.
+2. Test: 50 Anmeldeversuche mit unbekannter E-Mail → Begrenzung greift, Antwortzeit bleibt gleich (kein Aufzählen).
+3. Grenzen konfigurierbar, Vorgaben im Installer dokumentiert.
+
+## T-121 · Security-Header und Body-Limit
+**Status:** offen · **Schwere:** mittel · **Stufe:** A
+
+- `helmet` oder gleichwertig: HSTS, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`.
+- Body-Limit **bewusst setzen**. Heute gilt die Express-Vorgabe von 100 kB, während der Import per Zod 5000 Zeilen (~2,5 MB) erlaubt. Eines von beidem ist falsch.
+
+Abnahmekriterien:
+1. Test: Antwort trägt alle vier Header.
+2. Test: Import mit der **größten erlaubten** Zeilenzahl geht durch; eine Zeile mehr wird mit 413 abgewiesen, nicht mit einem Absturz.
+
+## T-122 · Verschlüsselte Tagessicherung mit Rückspielprobe
+**Status:** offen · **Schwere:** hoch · **Stufe:** A
+
+Eine Sicherung, die nie zurückgespielt wurde, ist keine Sicherung.
+
+- Täglich `pg_dump`, verschlüsselt, auf die externe SSD; zwei Platten im Wechsel.
+- `keys/store-jwt.key` gehört **in die Sicherung** (sonst sind alle 2FA-Geheimnisse verloren, siehe T-126).
+- **Wöchentlich automatisch** in eine Wegwerf-Datenbank zurückspielen und prüfen, dass die Migrationsprüfsummen und ein paar Kennzahlen stimmen.
+- Alter der letzten erfolgreichen Sicherung und der letzten erfolgreichen Probe lokal sichtbar.
+
+Abnahmekriterien:
+1. Test: Sicherung erstellen, in leere DB zurückspielen, Rechnungssummen und Bestand stimmen überein.
+2. Test: beschädigte Sicherungsdatei → Probe schlägt fehl und meldet es, statt stillzuschweigen.
+
+## T-123 · Installer für den Kundenserver
+**Status:** offen · **Schwere:** hoch · **Stufe:** A · **Abhängig von:** T-122
+
+Ein Befehl richtet einen Laden ein: PostgreSQL, Rollen und Passwörter erzeugen,
+Migrationen anwenden, Dienst einrichten, TLS im LAN, USV-Abschaltung (`nut` oder
+`apcupsd`), Sicherung einschalten, 4G-Fernwartung absichern.
+
+Abnahmekriterien:
+1. Auf einem frischen Linux läuft die Einrichtung ohne Handgriffe durch und die App meldet sich von einem Gerät an.
+2. Kein Geheimnis im Repo; alle erzeugt und mit Modus 0600 abgelegt.
+3. Bei leerer USV fährt der Server herunter, bevor der Strom ausgeht.
+
+## T-124 · Abhängigkeits-Scans und Lockfiles
+**Status:** offen · **Schwere:** mittel · **Stufe:** A
+
+- `npm audit` in `scripts/test-all.sh`, Schwelle `high`.
+- Dependabot oder gleichwertig für `backend/` und `app/`.
+- `app/` hat **keine** `package-lock.json` → Installationen sind nicht reproduzierbar. Nachziehen.
+- `license-server/` und `shared/` bleiben ohne Pakete (Regel 9).
+
+Abnahmekriterien:
+1. CI schlägt bei einer bekannten Lücke der Stufe `high` fehl.
+2. `npm ci` funktioniert in `backend/` **und** `app/`.
+
+## T-125 · Strukturierte Logs
+**Status:** offen · **Schwere:** mittel · **Stufe:** A
+
+Heute nutzen drei Dateien überhaupt einen Logger. Das Format jetzt festlegen, damit
+T-129 später nichts umbauen muss.
+
+- JSON je Zeile: Zeitstempel, Stufe, Ereignis, `tenant_id`, `device_id`, Dauer, Fehlercode.
+- **Niemals** personenbezogene Daten, Tokens, Passwörter, Beträge einzelner Kunden.
+- Lokaler Ringpuffer mit fester Größe, damit die Platte nicht vollläuft.
+
+Abnahmekriterien:
+1. Test: eine fehlgeschlagene Anmeldung erzeugt genau einen Eintrag, ohne E-Mail und ohne Token.
+2. Test: Ringpuffer überschreibt alte Einträge statt zu wachsen.
+
+## T-126 · Secret Rotation: JWT und TOTP entkoppeln
+**Status:** offen · **Schwere:** mittel · **Stufe:** A
+
+Heute wird der TOTP-Schlüssel aus dem privaten JWT-Schlüssel abgeleitet
+(`deriveTotpKey`). Folge: Der JWT-Schlüssel lässt sich **nie** drehen, und geht er
+verloren, sind alle gespeicherten 2FA-Geheimnisse unlesbar. Dazu ist der Standardpfad
+relativ – ein anderer Arbeitsordner erzeugt stillschweigend einen neuen Schlüssel.
+
+- Eigener TOTP-Schlüssel, unabhängig vom JWT-Schlüssel, beide drehbar.
+- Pfad als **Pflicht-Umgebungsvariable**, absolut; fehlt sie, startet der Dienst nicht.
+- Fehlt eine erwartete Schlüsseldatei, **Abbruch mit klarer Meldung** statt neuem Schlüssel.
+- Der Inhaber kann 2FA eines Mitarbeiters zurücksetzen (mit Audit-Eintrag).
+
+Abnahmekriterien:
+1. Test: JWT-Schlüssel drehen → alte Access-Tokens ungültig, gespeicherte 2FA-Geheimnisse **weiterhin** nutzbar.
+2. Test: Start ohne gesetzten Pfad schlägt fehl; Start mit fehlender Datei bricht ab und erzeugt keinen neuen Schlüssel.
+
+## T-127 · Rechteprüfung explizit machen
+**Status:** offen · **Schwere:** niedrig, aber strukturell · **Stufe:** A
+
+4 von 54 Routen haben keinen Rechte-Dekorator (`GET license/status`, `GET /me`,
+`POST /me/2fa/setup`, `POST /me/2fa/confirm`). Sie sind heute korrekt, weil sie nur
+auf `ctx.userId` arbeiten – aber ihre Sicherheit entsteht daraus, dass **nichts**
+dasteht. Eine neue Route in `me.controller.ts` wäre still für alle Rollen offen.
+
+- Sprechender Marker `@AnyRole()` für „jeder angemeldete Nutzer, nur eigene Daten".
+- Test, der **jede** Route ohne `@RequirePermission`, `@Public` oder `@AnyRole` durchfallen lässt – dieselbe Idee wie `db/tests/000_isolation_invariants_test.sql`, nur für die API.
+
+Abnahmekriterien:
+1. Test zählt alle Routen und meldet jede ohne Marker namentlich.
+2. Eine testweise eingefügte Route ohne Marker lässt die CI fehlschlagen.
+
+## T-128 · Outbox: Wiederholung, Giftschlange, Altersmetrik
+**Status:** offen · **Schwere:** mittel · **Stufe:** B
+
+Der Worker holt Ereignisse mit `SKIP LOCKED` ab, aber es gibt keinen
+Wiederholungspfad mit wachsendem Abstand, keine Ablage für dauerhaft
+fehlschlagende Ereignisse und keine Kennzahl „Alter des ältesten unverarbeiteten
+Ereignisses". Fällt der Worker aus, merkt es niemand. Voraussetzung für Webhooks
+(TTN) und für T-129.
+
+Abnahmekriterien:
+1. Test: ein Ereignis, dessen Verarbeitung dreimal scheitert, landet in der Giftschlange und blockiert die anderen nicht.
+2. Test: Altersmetrik ist abfragbar und steigt, wenn der Worker steht.
+
+## T-129 · Gesundheitsmeldung an den Lizenzserver
+**Status:** offen · **Schwere:** hoch ab Stufe B · **Abhängig von:** T-125, T-128
+
+Jeder Kundenserver meldet stündlich: Version, freier Speicherplatz, Alter der
+letzten erfolgreichen Sicherung **und Rückspielprobe**, Alter des ältesten
+unverarbeiteten Outbox-Ereignisses, Fehlerzahl seit der letzten Meldung.
+**Keine Geschäftsdaten.** Im Portal eine Liste, die rote Läden oben zeigt.
+
+Abnahmekriterien:
+1. Test: Meldung enthält keine personenbezogenen Daten und keine Beträge.
+2. Test: bleibt die Meldung aus, erscheint der Laden nach einer Schwelle als „nicht erreichbar".
+
+## T-130 · Flottenaktualisierung mit Staffelung und Rücksprung
+**Status:** offen · **Schwere:** hoch ab Stufe B · **Abhängig von:** T-123, T-129
+
+Ab etwa 50 Läden kann niemand mehr Server einzeln anfassen. Signierte Pakete,
+gestaffelte Verteilung (ein Laden → 10 % → alle), Gesundheitsprüfung nach der
+Aktualisierung und **automatischer Rücksprung** auf die vorherige Version, wenn sie
+fehlschlägt. Damit ist auch der Punkt „Rollback" erledigt: Migrationen bleiben nur
+vorwärts (Regel 8), zurückgesprungen wird auf Anwendungsebene.
+
+Abnahmekriterien:
+1. Test: Aktualisierung mit absichtlich fehlerhafter Gesundheitsprüfung springt zurück und meldet es.
+2. Test: ein nicht signiertes Paket wird abgelehnt.
+3. Die Verteilung bricht ab, wenn in der ersten Staffel ein Laden rot wird.
+
+## T-131 · Inventur gegen Zeitstempel statt Ladezeitpunkt
+**Status:** offen · **Schwere:** mittel · **Stufe:** B
+
+Die Zählung rechnet gegen den Bestand **beim Laden der Liste**. Wird währenddessen
+gebucht, stimmt die Differenz nicht. Bisher mit „außerhalb der Öffnungszeiten
+zählen" umgangen – das trägt bei 4 000 Läden nicht.
+
+Abnahmekriterien:
+1. Test: während einer offenen Zählung wird gebucht → die Differenz berücksichtigt die Buchung korrekt.
+2. Test: zwei Geräte zählen gleichzeitig verschiedene Regale → keine gegenseitige Beeinflussung.
+
+## T-132 · CSV-Import mengenbasiert
+**Status:** offen · **Schwere:** niedrig · **Stufe:** B
+
+Der Import verarbeitet 5000 Zeilen **einzeln** mit `SAVEPOINT` je Zeile, rund 15 000
+Hin- und Rückwege. Die Fehlertoleranz je Zeile muss bleiben, der Weg dorthin nicht.
+
+Abnahmekriterien:
+1. Test: 5000 Zeilen in deutlich unter einer Minute, Fehler weiterhin zeilengenau gemeldet.
+2. Test: eine fehlerhafte Zeile bricht die übrigen nicht ab (Verhalten unverändert).
+
+## T-133 · Cloud-Spiegel aus der Outbox
+**Status:** offen · **Stufe:** B/C · **Abhängig von:** T-128 · **Entscheidung Ahmed offen**
+
+Der lokale Server schiebt seine Outbox-Ereignisse zusätzlich an einen zentralen
+Spiegel, **nur Lesen, je Mandant getrennt verschlüsselt, freiwillig abschaltbar**.
+Löst drei Dinge auf einmal: Sicherung außer Haus, Berichte über mehrere Filialen,
+und den offenen Weg in die Cloud, ohne das Datenmodell anzufassen. Begründung in
+`docs/SCALING.md`, Abschnitt 4.
+
+Abnahmekriterien:
+1. Test: ein Mandant kann die Daten eines anderen im Spiegel weder lesen noch entschlüsseln.
+2. Test: Spiegel abgeschaltet → der Laden arbeitet unverändert weiter.
+3. Test: Verbindung tagelang weg → nach Rückkehr ist der Spiegel vollständig, ohne Doppelungen.
+
+## T-134 · Zweiter Lizenzserver
+**Status:** offen · **Stufe:** C
+
+Heute die einzige Stelle, deren dauerhafter Ausfall **alle** Kunden nach 14 Tagen in
+den Nur-Lesen-Modus schickt.
+
+Abnahmekriterien:
+1. Test: Ausfall des ersten Servers → Kundenserver gleichen beim zweiten ab, ohne Eingriff.
+2. Der Signierschlüssel bleibt offline; der zweite Server bekommt kein eigenes Signierrecht.
+
+---
+
 ## Prüfprotokoll (Claude)
 
 | Datum | Aufgabe | Ergebnis | Befund |
@@ -179,3 +383,5 @@ Abnahmekriterien:
 | 2026-11-03 | T-108 (PR #5) | erledigt (von Claude umgesetzt) | CI 18/18 grün. Lücke bei gemischten Filialen (RLS verbirgt fremde Zuordnungen) während der Umsetzung durch CI gefunden und behoben. |
 | 2026-11-03 | T-105 (PR #6) | erledigt (von Claude umgesetzt) | CI 19/19 grün beim ersten Lauf. Dokumente als HTML statt PDF (Arabisch), begründet in PR. |
 | 2026-11-03 | T-103 (PR #4) | erledigt (Befunde von Claude behoben) | CI 21/21 inkl. App-Typprüfung. Gerätetest offen (T-117). App-Plan T-109–T-117 angelegt. |
+| 2026-12-06 | Sicherheitsprüfung (PR #21) | abgeschlossen | Gegen echte PostgreSQL geprüft, nicht aus dem Code gelesen. Angriffsseite in gutem Zustand: SQL-Injection, Authentifizierung, Rechte, Validierung, Output-Encoding, Least Privilege, Idempotenz und Audit-Log alle belegt. Neuer Invariantentest (I1–I8) prüft Regeln über **alle** Tabellen; gegen vier absichtlich eingebaute Lücken verifiziert. Befunde SEC-1 bis SEC-5 → T-120 ff. |
+| 2026-12-20 | Skalierungsanalyse (PR #21) | abgeschlossen | Ahmed nennt als Ziel 100 000 **Mitarbeiter** über alle Läden ≈ 4 000 Läden. Kernbefund: die Last je Server bleibt unverändert winzig, das Risiko liegt in der Flotte (Aktualisierung, Überwachung, Sicherung, Rücksprung). 22 Punkte geprüft: 10 erledigt, 4 teilweise, 7 fehlen, 1 entfällt. Stufenmodell und Empfehlung zur Datenhaltung in `docs/SCALING.md`; Entscheidung Datenhaltung bleibt bei Ahmed (T-133). |

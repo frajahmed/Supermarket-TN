@@ -40,6 +40,9 @@ Ein Verstoß gegen eine dieser Regeln führt zur Ablehnung, auch wenn alle Tests
 | `backend/src/core/` | Framework-freier Kern: `license-gate.ts`, `auth-flow.ts`, `jwt.ts`; Tests in `backend/test-core/` |
 | `backend/src/` | NestJS-Kundenserver: `db/`, `auth/`, `licensing/`, `inventory/`, `realtime/`, `common/` |
 | `docs/TASKS.md` | Aufgabenliste mit Abnahmekriterien (Quelle der Wahrheit für die nächste Arbeit) |
+| `docs/SECURITY.md` | Bedrohungsmodell, die fünf Schichten der Mandantentrennung, offene Lücken |
+| `docs/SCALING.md` | Was bei Wachstum zuerst bricht, Stufenmodell, Zielarchitektur |
+| `docs/HARDWARE.md` | Hardware beim Kunden, Budget, Integrationspunkte (Scanner, Bondrucker) |
 | `scripts/test-all.sh` | Gesamtprüfung, die Claude vor jeder Freigabe ausführt |
 
 ## 4. Befehle
@@ -77,6 +80,7 @@ TypeScript wird von Node direkt ausgeführt (Type Stripping): Nur löschbare Syn
 - [ ] Alle Abnahmekriterien der Aufgabe erfüllt und durch Tests belegt
 - [ ] `scripts/test-all.sh` grün, keine übersprungenen Tests ohne Begründung
 - [ ] Neue Tabellen: `tenant_id`, RLS (`ENABLE` + `FORCE`), Policy, Grants, Test „anderer Mandant sieht nichts“
+- [ ] `db/tests/000_isolation_invariants_test.sql` grün. Er prüft Regeln über **alle** Tabellen: eine neue Tabelle ohne `tenant_id` oder ohne vollen RLS-Schutz lässt ihn fehlschlagen. Eine Tabelle ohne `tenant_id` gehört nur dann in seine Ausnahmeliste, wenn sie wirklich global ist (Währungen, Rechtenamen, Steuersätze) – mit Begründung im selben Commit
 - [ ] Neue Endpunkte: `@RequirePermission(...)`, Zod-Validierung, Test für 401/403
 - [ ] Beträge in Minor Units, Texte für Nutzer über i18n-Schlüssel (ar/fr/en)
 - [ ] Keine Änderung an bereits angewendeten Migrationen (siehe `scripts/migration-checksums.txt`), keine Geheimnisse, keine neuen Pakete in `license-server/`/`shared/`
